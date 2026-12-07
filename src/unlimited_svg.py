@@ -116,10 +116,57 @@ def load_model(model_path: str, device: str, dtype: str, quiet: bool):
     return model, tokenizer
 
 
-def install_generate_override(model, args) -> None:
-    import torch
+def make_svg_stop_criteria(tokenizer):
+    """Stop once the root ``<svg>`` element has been closed.
+
+    The model occasionally emits nested ``<svg>`` elements, so a plain search
+    for the first ``</svg>`` would truncate valid output.  This keeps a small
+    tag-depth counter and only stops when the outermost element is complete.
+    """
+    from transformers import StoppingCriteria
+
+    class StopOnSvg(StoppingCriteria):
+        def __init__(self):
+            super().__init__()
+            self.processed = 0
+            self.pending = ""
+            self.depth = 0
+            self.seen_open = False
+
+        def __call__(self, input_ids, scores, **kwargs):
+            length = input_ids.shape[-1]
+            if length <= self.processed:
+                return False
+
+            new_ids = input_ids[0, self.processed :].tolist()
+            self.processed = length
+            text = self.pending + tokenizer.decode(new_ids, skip_special_tokens=True)
+
+            for tag in SVG_TAG_RE.findall(text):
+                if tag.startswith("</"):
+                    if self.depth:
+                        self.depth -= 1
+                elif not tag.rstrip().endswith("/>"):
+                    self.depth += 1
+                    self.seen_open = True
+
+            # Keep a possibly incomplete trailing tag for the next step.
+            last_bracket = text.rfind("<")
+            if last_bracket >= 0 and text.find(">", last_bracket) < 0:
+                self.pending = text[last_bracket:]
+            else:
+                self.pending = ""
+
+            return self.seen_open and self.depth == 0
+
+    return StopOnSvg()
+
+
+def install_generate_override(model, tokenizer, args) -> None:
+    from transformers import StoppingCriteriaList
 
     original_generate = model.generate
+    stop_on_svg = StoppingCriteriaList([make_svg_stop_criteria(tokenizer)])
 
     def generate(*call_args, **kwargs):
         kwargs.pop("temperature", None)
@@ -129,6 +176,7 @@ def install_generate_override(model, args) -> None:
             max_new_tokens=args.max_new_tokens,
             no_repeat_ngram_size=args.no_repeat_ngram_size,
             repetition_penalty=args.repetition_penalty,
+            stopping_criteria=stop_on_svg,
         )
         if args.temperature > 0:
             kwargs.update(
@@ -143,9 +191,46 @@ def install_generate_override(model, args) -> None:
     model.generate = generate
 
 
+SVG_TAG_RE = re.compile(r"<svg\b[^>]*>|</svg\s*>")
+
+
 def extract_svg(raw: str) -> Optional[str]:
-    match = re.search(r"<svg\b.*?</svg>", raw, re.DOTALL)
-    return match.group(0) if match else None
+    """Extract the root SVG, accounting for nested <svg> elements."""
+    start = raw.find("<svg")
+    if start < 0:
+        return None
+
+    depth = 0
+    position = start
+    while True:
+        open_bracket = raw.find("<", position)
+        if open_bracket < 0:
+            return None
+
+        if raw.startswith("</svg", open_bracket):
+            close_bracket = raw.find(">", open_bracket)
+            if close_bracket < 0 or depth == 0:
+                return None
+            depth -= 1
+            if depth == 0:
+                return raw[start : close_bracket + 1]
+            position = close_bracket + 1
+        elif raw.startswith("<svg", open_bracket):
+            following = raw[open_bracket + 4 : open_bracket + 5]
+            if following in ("", " ", "\t", "\n", "\r", ">", "/"):
+                close_bracket = raw.find(">", open_bracket)
+                if close_bracket < 0:
+                    return None
+                if raw[open_bracket:close_bracket].rstrip().endswith("/"):
+                    if depth == 0:
+                        return raw[start : close_bracket + 1]
+                else:
+                    depth += 1
+                position = close_bracket + 1
+            else:
+                position = open_bracket + 4
+        else:
+            position = open_bracket + 1
 
 
 def write_text(path: Optional[str], text: str, *, force: bool) -> None:
@@ -272,14 +357,14 @@ def build_parser() -> argparse.ArgumentParser:
     sampling.add_argument(
         "--repetition-penalty",
         type=float,
-        default=1.0,
-        help="repetition penalty",
+        default=1.1,
+        help="repetition penalty (1.0 disables it)",
     )
     sampling.add_argument(
         "--no-repeat-ngram-size",
         type=int,
         default=0,
-        help="block repeated n-grams (0 disables the block list)",
+        help="block repeated n-grams of this many tokens (0 disables the block list)",
     )
     sampling.add_argument(
         "--seed",
@@ -347,7 +432,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             model_path = snapshot_download(DEFAULT_MODEL)
 
         model, tokenizer = load_model(model_path, args.device, args.dtype, args.quiet)
-        install_generate_override(model, args)
+        install_generate_override(model, tokenizer, args)
 
         with tempfile.TemporaryDirectory(prefix="unlimited-svg-") as temporary:
             directory = Path(temporary)

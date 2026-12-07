@@ -62,6 +62,11 @@ unlimited-svg input.png -o - --raw-output out.txt         # SVG on stdout
 The default 2048×2048 input needs more than 8 GB of VRAM; on an 8 GB card use
 `--base-size 1024 --image-size 1024` as shown above.
 
+Generation stops as soon as the root `</svg>` is complete, and the default
+repetition penalty (`--repetition-penalty 1.1`) prevents the greedy decoder from
+falling into token loops on dense images. Pass `--repetition-penalty 1.0
+--no-repeat-ngram-size 0` to disable those safeguards.
+
 Documentation and links in the program are the same as the upstream model:
 <https://huggingface.co/baidu/Unlimited-SVG>.
 
@@ -92,6 +97,12 @@ unlimited-svg-rs input.png -o out.svg --max-new-tokens 8000
 unlimited-svg-rs input.png -o out.svg --temperature 0.6 --seed 42
 unlimited-svg-rs input.png -o out.svg --threads 8
 ```
+
+Like the Python CLI, it stops at the complete root `</svg>` and applies a
+repetition penalty of `1.1` by default. Greedy decoding on dense schematics and
+posters can otherwise end in a loop such as `H5V173H5V173...` until the token
+limit. Use `--repetition-penalty 1.0 --no-repeat-ngram-size 0` to restore raw
+greedy decoding.
 
 The package pins:
 

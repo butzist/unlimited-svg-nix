@@ -5,6 +5,7 @@
 //! multimodal (`mtmd`) interface.  The weights and the patched llama.cpp are
 //! fetched at build time, so no network access happens when the binary runs.
 
+use std::collections::HashSet;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
@@ -23,6 +24,8 @@ use llama_cpp_2::model::params::LlamaModelParams;
 use llama_cpp_2::model::{LlamaChatMessage, LlamaChatTemplate, LlamaModel};
 use llama_cpp_2::mtmd::{self, MtmdBitmap, MtmdContext, MtmdContextParams, MtmdInputText};
 use llama_cpp_2::sampling::LlamaSampler;
+use llama_cpp_2::token::data_array::LlamaTokenDataArray;
+use llama_cpp_2::token::LlamaToken;
 
 const MODEL_IMAGE_SIZE: u32 = 2048;
 const DEFAULT_MARKER_PROMPT: &str = " SVG:";
@@ -66,6 +69,18 @@ struct Args {
     /// Sampling temperature; 0 means greedy decoding
     #[arg(long, default_value_t = 0.0)]
     temperature: f32,
+
+    /// Block repeated n-grams of this many tokens (0 disables the block list)
+    #[arg(long, default_value_t = 0)]
+    no_repeat_ngram_size: usize,
+
+    /// Penalize tokens that appeared in the last N tokens (1.0 disables)
+    #[arg(long, default_value_t = 1.1)]
+    repetition_penalty: f32,
+
+    /// Number of recent tokens considered by --repetition-penalty
+    #[arg(long, default_value_t = 256)]
+    repeat_last_n: usize,
 
     /// Random seed for sampling
     #[arg(long)]
@@ -130,11 +145,128 @@ fn prepare_image(source: &Path, destination: &Path, size: u32) -> Result<()> {
     Ok(())
 }
 
-/// Extract the first well-formed-looking `<svg>...</svg>` element.
+/// Find the end of the root `<svg>...</svg>` element, accounting for nested
+/// `<svg>` elements that the model sometimes emits inside groups.
+fn root_svg_end(raw: &[u8]) -> Option<usize> {
+    let start = find_bytes(raw, b"<svg")?;
+    let mut depth = 0usize;
+    let mut cursor = start;
+
+    while cursor < raw.len() {
+        let lt = cursor + find_bytes(&raw[cursor..], b"<")?;
+        let rest = &raw[lt..];
+
+        if rest.starts_with(b"</svg") {
+            let gt = lt + find_bytes(rest, b">")?;
+            if depth <= 1 {
+                return Some(gt + 1);
+            }
+            depth -= 1;
+            cursor = gt + 1;
+        } else if rest.starts_with(b"<svg") {
+            // Reject identifiers such as `<svgfoo` and count real tags.
+            let is_tag = matches!(
+                rest.get(4).copied(),
+                Some(b' ' | b'\t' | b'\n' | b'\r' | b'>' | b'/')
+            );
+            if !is_tag {
+                cursor = lt + 4;
+                continue;
+            }
+            let gt = lt + find_bytes(rest, b">")?;
+            let before = &raw[lt..gt];
+            let last = before.iter().rev().find(|byte| !byte.is_ascii_whitespace());
+            if last == Some(&b'/') {
+                if depth == 0 {
+                    return Some(gt + 1);
+                }
+            } else {
+                depth += 1;
+            }
+            cursor = gt + 1;
+        } else {
+            cursor = lt + 1;
+        }
+    }
+
+    None
+}
+
+/// Extract the first complete root `<svg>...</svg>` element.
 fn extract_svg(raw: &str) -> Option<&str> {
     let start = raw.find("<svg")?;
-    let end = raw[start..].find("</svg>")? + start + "</svg>".len();
+    let end = root_svg_end(&raw.as_bytes()[start..])? + start;
     Some(&raw[start..end])
+}
+
+/// Find the first occurrence of `needle` in `haystack`.
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+/// Ban tokens that would complete an n-gram already present in the generated
+/// text.  This mirrors transformers' `no_repeat_ngram_size` and keeps the model
+/// from falling into short output loops such as `H5V173H5V173...`.
+fn ban_repeated_ngrams(
+    data: &mut LlamaTokenDataArray,
+    generated: &[LlamaToken],
+    ngram_size: usize,
+) {
+    if ngram_size < 2 || generated.len() < ngram_size {
+        return;
+    }
+
+    let prefix_len = ngram_size - 1;
+    let prefix = &generated[generated.len() - prefix_len..];
+    let mut banned = HashSet::new();
+    for start in 0..=generated.len() - ngram_size {
+        if generated[start..start + prefix_len]
+            .iter()
+            .eq(prefix.iter())
+        {
+            banned.insert(generated[start + prefix_len]);
+        }
+    }
+    if banned.is_empty() {
+        return;
+    }
+
+    for token in &mut data.data {
+        if banned.contains(&token.id()) {
+            token.set_logit(f32::NEG_INFINITY);
+        }
+    }
+}
+
+/// Down-weight logits of tokens that occur in the recent history.  This is the
+/// usual repetition penalty; unlike an n-gram block list it also discourages
+/// slow, near-repetitive degeneration where the exact n-gram keeps changing.
+fn apply_repetition_penalty(
+    data: &mut LlamaTokenDataArray,
+    generated: &[LlamaToken],
+    last_n: usize,
+    penalty: f32,
+) {
+    if penalty <= 1.0 || last_n == 0 {
+        return;
+    }
+
+    let start = generated.len().saturating_sub(last_n);
+    let mut penalized = HashSet::new();
+    for token in &generated[start..] {
+        if !penalized.insert(*token) {
+            continue;
+        }
+        let Some(entry) = data.data.get_mut(token.0 as usize) else {
+            continue;
+        };
+        let logit = entry.logit();
+        entry.set_logit(if logit > 0.0 {
+            logit / penalty
+        } else {
+            logit * penalty
+        });
+    }
 }
 
 fn write_output(path: &Path, text: &str, force: bool) -> Result<()> {
@@ -278,21 +410,46 @@ fn run(args: &Args) -> Result<()> {
     }
 
     let mut sampler = if args.temperature > 0.0 {
-        LlamaSampler::chain_simple([
+        Some(LlamaSampler::chain_simple([
             LlamaSampler::temp(args.temperature),
             LlamaSampler::dist(args.seed.unwrap_or(0)),
-        ])
+        ]))
     } else {
-        LlamaSampler::greedy()
+        None
     };
 
     let mut raw_bytes: Vec<u8> = Vec::new();
+    let mut generated: Vec<LlamaToken> = Vec::new();
     let mut batch = LlamaBatch::new(2048, 1);
     let mut piece_buffer = Vec::new();
 
     for step in 0..args.max_new_tokens {
-        let token = sampler.sample(&context, -1);
-        sampler.accept(token);
+        let token = if let Some(sampler) = sampler.as_mut() {
+            let mut data = context.token_data_array();
+            apply_repetition_penalty(
+                &mut data,
+                &generated,
+                args.repeat_last_n,
+                args.repetition_penalty,
+            );
+            ban_repeated_ngrams(&mut data, &generated, args.no_repeat_ngram_size);
+            data.apply_sampler(sampler);
+            data.selected_token()
+                .expect("the sampler did not select a token")
+        } else {
+            let mut data = context.token_data_array();
+            apply_repetition_penalty(
+                &mut data,
+                &generated,
+                args.repeat_last_n,
+                args.repetition_penalty,
+            );
+            ban_repeated_ngrams(&mut data, &generated, args.no_repeat_ngram_size);
+            data.sample_token_greedy()
+        };
+        if let Some(sampler) = sampler.as_mut() {
+            sampler.accept(token);
+        }
 
         if debug && step < 24 {
             let mut dbg = Vec::new();
@@ -316,6 +473,17 @@ fn run(args: &Args) -> Result<()> {
             .vocab()
             .token_to_piece_into(token, &mut piece_buffer, false, None);
         raw_bytes.extend_from_slice(&piece_buffer);
+
+        // A complete root SVG is the intended answer; anything the model emits
+        // afterwards is either chat-template noise or a repetition loop.
+        if find_bytes(&raw_bytes, b"</svg").is_some() {
+            if let Some(end) = root_svg_end(&raw_bytes) {
+                raw_bytes.truncate(end);
+                break;
+            }
+        }
+
+        generated.push(token);
 
         batch.clear();
         batch.add(token, n_past, &[0], true)?;
