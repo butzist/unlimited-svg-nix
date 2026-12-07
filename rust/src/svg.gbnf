@@ -1,0 +1,77 @@
+# Grammar for a well-formed SVG document.
+#
+# The root rule accepts exactly one <svg>...</svg> element (plus surrounding
+# whitespace).  Because llama.cpp only allows the EOS token when the grammar
+# can terminate, generation cannot stop before the root element is closed.
+#
+# Element names are enumerated so opening and closing tags must match.  The
+# grammar intentionally allows text anywhere it is legal in XML; it is a
+# well-formedness grammar, not a full SVG schema.
+
+root ::= ws? svg ws?
+
+ws ::= [ \t\n\r]+
+
+svg ::= "<svg" attrs ws? ( "/>" | ">" content "</svg>" )
+g ::= "<g" attrs ws? ( "/>" | ">" content "</g>" )
+defs ::= "<defs" attrs ws? ( "/>" | ">" content "</defs>" )
+symbol ::= "<symbol" attrs ws? ( "/>" | ">" content "</symbol>" )
+pattern ::= "<pattern" attrs ws? ( "/>" | ">" content "</pattern>" )
+marker ::= "<marker" attrs ws? ( "/>" | ">" content "</marker>" )
+mask ::= "<mask" attrs ws? ( "/>" | ">" content "</mask>" )
+clipPath ::= "<clipPath" attrs ws? ( "/>" | ">" content "</clipPath>" )
+linearGradient ::= "<linearGradient" attrs ws? ( "/>" | ">" content "</linearGradient>" )
+radialGradient ::= "<radialGradient" attrs ws? ( "/>" | ">" content "</radialGradient>" )
+filter ::= "<filter" attrs ws? ( "/>" | ">" content "</filter>" )
+text ::= "<text" attrs ws? ( "/>" | ">" content "</text>" )
+tspan ::= "<tspan" attrs ws? ( "/>" | ">" content "</tspan>" )
+textPath ::= "<textPath" attrs ws? ( "/>" | ">" content "</textPath>" )
+a ::= "<a" attrs ws? ( "/>" | ">" content "</a>" )
+switch ::= "<switch" attrs ws? ( "/>" | ">" content "</switch>" )
+foreignObject ::= "<foreignObject" attrs ws? ( "/>" | ">" content "</foreignObject>" )
+
+style ::= "<style" attrs ws? ( "/>" | ">" textContent "</style>" )
+title ::= "<title" attrs ws? ( "/>" | ">" textContent "</title>" )
+desc ::= "<desc" attrs ws? ( "/>" | ">" textContent "</desc>" )
+metadata ::= "<metadata" attrs ws? ( "/>" | ">" textContent "</metadata>" )
+script ::= "<script" attrs ws? ( "/>" | ">" textContent "</script>" )
+
+path ::= "<path" attrs ws? ( "/>" | ">" ws? "</path>" )
+rect ::= "<rect" attrs ws? ( "/>" | ">" ws? "</rect>" )
+circle ::= "<circle" attrs ws? ( "/>" | ">" ws? "</circle>" )
+ellipse ::= "<ellipse" attrs ws? ( "/>" | ">" ws? "</ellipse>" )
+line ::= "<line" attrs ws? ( "/>" | ">" ws? "</line>" )
+polyline ::= "<polyline" attrs ws? ( "/>" | ">" ws? "</polyline>" )
+polygon ::= "<polygon" attrs ws? ( "/>" | ">" ws? "</polygon>" )
+use ::= "<use" attrs ws? ( "/>" | ">" ws? "</use>" )
+image ::= "<image" attrs ws? ( "/>" | ">" ws? "</image>" )
+stop ::= "<stop" attrs ws? ( "/>" | ">" ws? "</stop>" )
+animate ::= "<animate" attrs ws? ( "/>" | ">" ws? "</animate>" )
+animateTransform ::= "<animateTransform" attrs ws? ( "/>" | ">" ws? "</animateTransform>" )
+animateMotion ::= "<animateMotion" attrs ws? ( "/>" | ">" ws? "</animateMotion>" )
+set ::= "<set" attrs ws? ( "/>" | ">" ws? "</set>" )
+
+feGaussianBlur ::= "<feGaussianBlur" attrs ws? ( "/>" | ">" ws? "</feGaussianBlur>" )
+feOffset ::= "<feOffset" attrs ws? ( "/>" | ">" ws? "</feOffset>" )
+feBlend ::= "<feBlend" attrs ws? ( "/>" | ">" ws? "</feBlend>" )
+feColorMatrix ::= "<feColorMatrix" attrs ws? ( "/>" | ">" ws? "</feColorMatrix>" )
+feComposite ::= "<feComposite" attrs ws? ( "/>" | ">" ws? "</feComposite>" )
+feFlood ::= "<feFlood" attrs ws? ( "/>" | ">" ws? "</feFlood>" )
+feMorphology ::= "<feMorphology" attrs ws? ( "/>" | ">" ws? "</feMorphology>" )
+feTurbulence ::= "<feTurbulence" attrs ws? ( "/>" | ">" ws? "</feTurbulence>" )
+feDisplacementMap ::= "<feDisplacementMap" attrs ws? ( "/>" | ">" ws? "</feDisplacementMap>" )
+feDropShadow ::= "<feDropShadow" attrs ws? ( "/>" | ">" ws? "</feDropShadow>" )
+feMerge ::= "<feMerge" attrs ws? ( "/>" | ">" content "</feMerge>" )
+feMergeNode ::= "<feMergeNode" attrs ws? ( "/>" | ">" ws? "</feMergeNode>" )
+
+content ::= (chars | entity | element)*
+textContent ::= (chars | entity)*
+element ::= svg | g | defs | symbol | pattern | marker | mask | clipPath | linearGradient | radialGradient | filter | text | tspan | textPath | a | switch | foreignObject | style | title | desc | metadata | script | path | rect | circle | ellipse | line | polyline | polygon | use | image | stop | animate | animateTransform | animateMotion | set | feGaussianBlur | feOffset | feBlend | feColorMatrix | feComposite | feFlood | feMorphology | feTurbulence | feDisplacementMap | feDropShadow | feMerge | feMergeNode
+
+chars ::= [^<&]+
+entity ::= "&" ( "amp" | "lt" | "gt" | "quot" | "apos" | "#" [0-9]+ | "#x" [0-9a-fA-F]+ ) ";"
+
+attrs ::= (ws attr)*
+attr ::= name ws? "=" ws? value
+name ::= [a-zA-Z_:] [a-zA-Z0-9_.:-]*
+value ::= "\"" ([^"<&] | entity)* "\"" | "'" ([^'<&] | entity)* "'"

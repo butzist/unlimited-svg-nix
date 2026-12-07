@@ -30,6 +30,7 @@ use llama_cpp_2::token::LlamaToken;
 const MODEL_IMAGE_SIZE: u32 = 2048;
 const DEFAULT_MARKER_PROMPT: &str = " SVG:";
 const CHAT_TEMPLATE: &str = "deepseek-ocr";
+const SVG_GRAMMAR: &str = include_str!("svg.gbnf");
 
 #[derive(Debug, Parser)]
 #[command(
@@ -46,7 +47,7 @@ struct Args {
     #[arg(short, long)]
     output: Option<PathBuf>,
 
-    /// Raw model output path (default: <output stem>.txt), or '-' for stdout
+    /// Raw model output path, or '-' for stdout (default: not written)
     #[arg(long)]
     raw_output: Option<PathBuf>,
 
@@ -69,6 +70,10 @@ struct Args {
     /// Sampling temperature; 0 means greedy decoding
     #[arg(long, default_value_t = 0.0)]
     temperature: f32,
+
+    /// Do not constrain generation with the built-in SVG grammar
+    #[arg(long)]
+    no_grammar: bool,
 
     /// Block repeated n-grams of this many tokens (0 disables the block list)
     #[arg(long, default_value_t = 0)]
@@ -303,17 +308,17 @@ fn run(args: &Args) -> Result<()> {
         .output
         .clone()
         .unwrap_or_else(|| args.image.with_extension("svg"));
-    let raw_output = args
-        .raw_output
-        .clone()
-        .unwrap_or_else(|| output.with_extension("txt"));
+    let raw_output = args.raw_output.clone();
 
-    for path in [&output, &raw_output] {
+    if output.exists() && !args.force {
+        bail!("{} already exists (use --force to overwrite)", output.display());
+    }
+    if let Some(path) = &raw_output {
         if path.exists() && !args.force {
             bail!("{} already exists (use --force to overwrite)", path.display());
         }
     }
-    if output == Path::new("-") && raw_output == Path::new("-") {
+    if output == Path::new("-") && raw_output.as_deref() == Some(Path::new("-")) {
         bail!("--output and --raw-output cannot both be '-'");
     }
 
@@ -409,14 +414,20 @@ fn run(args: &Args) -> Result<()> {
         eprintln!("unlimited-svg-rs: prompt tokens = {n_past}");
     }
 
-    let mut sampler = if args.temperature > 0.0 {
-        Some(LlamaSampler::chain_simple([
-            LlamaSampler::temp(args.temperature),
-            LlamaSampler::dist(args.seed.unwrap_or(0)),
-        ]))
+    let mut samplers = Vec::new();
+    if !args.no_grammar {
+        samplers.push(
+            LlamaSampler::grammar(&model, SVG_GRAMMAR, "root")
+                .context("building the SVG grammar")?,
+        );
+    }
+    if args.temperature > 0.0 {
+        samplers.push(LlamaSampler::temp(args.temperature));
+        samplers.push(LlamaSampler::dist(args.seed.unwrap_or(0)));
     } else {
-        None
-    };
+        samplers.push(LlamaSampler::greedy());
+    }
+    let mut sampler = LlamaSampler::chain_simple(samplers);
 
     let mut raw_bytes: Vec<u8> = Vec::new();
     let mut generated: Vec<LlamaToken> = Vec::new();
@@ -424,32 +435,19 @@ fn run(args: &Args) -> Result<()> {
     let mut piece_buffer = Vec::new();
 
     for step in 0..args.max_new_tokens {
-        let token = if let Some(sampler) = sampler.as_mut() {
-            let mut data = context.token_data_array();
-            apply_repetition_penalty(
-                &mut data,
-                &generated,
-                args.repeat_last_n,
-                args.repetition_penalty,
-            );
-            ban_repeated_ngrams(&mut data, &generated, args.no_repeat_ngram_size);
-            data.apply_sampler(sampler);
-            data.selected_token()
-                .expect("the sampler did not select a token")
-        } else {
-            let mut data = context.token_data_array();
-            apply_repetition_penalty(
-                &mut data,
-                &generated,
-                args.repeat_last_n,
-                args.repetition_penalty,
-            );
-            ban_repeated_ngrams(&mut data, &generated, args.no_repeat_ngram_size);
-            data.sample_token_greedy()
-        };
-        if let Some(sampler) = sampler.as_mut() {
-            sampler.accept(token);
-        }
+        let mut data = context.token_data_array();
+        apply_repetition_penalty(
+            &mut data,
+            &generated,
+            args.repeat_last_n,
+            args.repetition_penalty,
+        );
+        ban_repeated_ngrams(&mut data, &generated, args.no_repeat_ngram_size);
+        data.apply_sampler(&mut sampler);
+        let token = data
+            .selected_token()
+            .expect("the sampler did not select a token");
+        sampler.accept(token);
 
         if debug && step < 24 {
             let mut dbg = Vec::new();
@@ -499,13 +497,16 @@ fn run(args: &Args) -> Result<()> {
         bail!("the model returned no output");
     }
 
-    write_output(&raw_output, raw, args.force)?;
+    if let Some(path) = &raw_output {
+        write_output(path, raw, args.force)?;
+    }
 
-    let svg = extract_svg(raw).with_context(|| {
-        format!(
+    let svg = extract_svg(raw).with_context(|| match &raw_output {
+        Some(path) => format!(
             "the model output does not contain a complete <svg>...</svg> element; raw output saved to {}",
-            raw_output.display()
-        )
+            path.display()
+        ),
+        None => "the model output does not contain a complete <svg>...</svg> element; use --raw-output to save the model output".to_string(),
     })?;
 
     write_output(&output, svg, args.force)?;

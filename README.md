@@ -94,6 +94,7 @@ and lowering the input size would not save VRAM. Useful options:
 ```console
 unlimited-svg-rs --help
 unlimited-svg-rs input.png -o out.svg --max-new-tokens 8000
+unlimited-svg-rs input.png -o out.svg --raw-output out.txt
 unlimited-svg-rs input.png -o out.svg --temperature 0.6 --seed 42
 unlimited-svg-rs input.png -o out.svg --threads 8
 ```
@@ -103,6 +104,13 @@ repetition penalty of `1.1` by default. Greedy decoding on dense schematics and
 posters can otherwise end in a loop such as `H5V173H5V173...` until the token
 limit. Use `--repetition-penalty 1.0 --no-repeat-ngram-size 0` to restore raw
 greedy decoding.
+
+The Rust CLI additionally constrains generation with a built-in GBNF grammar
+for well-formed SVG. The grammar requires matching open and close tags, and it
+cannot terminate early: the end-of-generation token is only available after the
+outer `<svg>` element has been closed. Pass `--no-grammar` to disable this and
+sample raw model text. The raw model output is not written unless
+`--raw-output` is given.
 
 The package pins:
 
