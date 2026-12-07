@@ -1,0 +1,36 @@
+Link CUDA libraries dynamically when building llama.cpp as a static library.
+
+CUDA 13 in nixpkgs no longer ships libcublas_static.a or libculibos.a, so the
+upstream static-linking branch cannot work.  The CUDA runtime and cuBLAS are
+still available as shared libraries in the merged toolkit.
+
+--- a/build.rs
++++ b/build.rs
+@@ -1330,15 +1330,19 @@
+             // ✅ On non-Windows platforms (e.g., Linux), static linking is preferred and supported.
+             // Static libraries like cudart_static and cublas_static depend on culibos.
+ 
+-            println!("cargo:rustc-link-lib=static=cudart_static");
+-            println!("cargo:rustc-link-lib=static=cublas_static");
+-            println!("cargo:rustc-link-lib=static=cublasLt_static");
++            // nixpkgs' CUDA 13 package does not provide the static cuBLAS or
++            // culibos archives; link the runtime and cuBLAS dynamically.
++            println!("cargo:rustc-link-lib=cudart");
++            println!("cargo:rustc-link-lib=cublas");
++            println!("cargo:rustc-link-lib=cublasLt");
++
++            if let Ok(cuda_path) = std::env::var("CUDA_PATH") {
++                println!("cargo:rustc-link-search=native={cuda_path}/lib");
++                println!("cargo:rustc-link-search=native={cuda_path}/lib/stubs");
++            }
+ 
+             // Link to CUDA driver API (libcuda.so)
+             if !cfg!(feature = "cuda-no-vmm") {
+                 println!("cargo:rustc-link-lib=cuda");
+             }
+-
+-            // culibos is required when statically linking cudart_static
+-            println!("cargo:rustc-link-lib=static=culibos");
+         }
+     }
+ 

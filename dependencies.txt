@@ -1,0 +1,6 @@
+uv venv .venv-svg-hf --python 3.12
+uv pip install --python .venv-svg-hf/bin/python \
+  torch==2.6.0 torchvision==0.21.0 transformers==4.46.3 tokenizers==0.20.3 \
+  safetensors==0.8.0 pillow==13.0.0 einops==0.8.2 addict==2.4.0 \
+  easydict==1.14 accelerate==1.16.0 requests==2.34.2 \
+  huggingface_hub==0.36.0

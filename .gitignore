@@ -1,0 +1,8 @@
+/result
+/result-*
+.direnv/
+.venv/
+__pycache__/
+*.pyc
+rust/target/
+.DS_Store
